@@ -53,7 +53,22 @@ public final class NwsCommands
             .then(Commands.argument("joueur", EntityArgument.player())
                 .requires(src -> src.hasPermission(2))
                 .executes(NwsCommands::randomTpPlayer)));
-        NwsLog.info("Commandes enregistrees : /spawn, /setspawn all|here|off, /randomtp [joueur]");
+        dispatcher.register(Commands.literal("spawnexport")
+            .requires(src -> src.hasPermission(2))
+            .executes(NwsCommands::spawnExport));
+        dispatcher.register(Commands.literal("spawnimport")
+            .requires(src -> src.hasPermission(2))
+            .executes(ctx -> NwsCommands.spawnImport(ctx, "spawn.zip"))
+            .then(Commands.argument("fichier", StringArgumentType.word())
+                .suggests((throwContext, builder) -> {
+                    NwsCommands.listExportNames(throwContext.getSource().getServer())
+                        .forEach(builder::suggest);
+                    return builder.buildFuture();
+                })
+                .executes(ctx -> NwsCommands.spawnImport(ctx,
+                    StringArgumentType.getString(ctx, "fichier")))));
+        NwsLog.info("Commandes enregistrees : /spawn, /setspawn all|here|off, /randomtp [joueur], "
+            + "/spawnexport, /spawnimport [fichier]");
     }
 
     // ------------------------------------------------------------------ /spawn
@@ -165,6 +180,69 @@ public final class NwsCommands
             default -> ctx.getSource().sendFailure(Component.literal("§cUsage : /setspawn <all|here|off>"));
         }
         return Command.SINGLE_SUCCESS;
+    }
+
+    // ------------------------------------------------------------------ /spawnexport, /spawnimport
+
+    /**
+     * /spawnexport : exporte la dimension spawn complete (region, entites, poi, data)
+     * + l'etat (/setspawn all, spot) vers newworldspawn/exports/spawn.zip.
+     */
+    static int spawnExport(final CommandContext<CommandSourceStack> ctx)
+    {
+        try
+        {
+            final java.nio.file.Path zipPath = SpawnIO.export(ctx.getSource().getServer());
+            final long size = java.nio.file.Files.size(zipPath);
+            ctx.getSource().sendSuccess(() -> Component.literal(
+                "§aDimension spawn exportée : §f" + zipPath.getFileName() + "§a ("
+                    + (size / 1024) + " Ko) dans §fnewworldspawn/exports/§a."), false);
+            return Command.SINGLE_SUCCESS;
+        }
+        catch (final Exception e)
+        {
+            NwsLog.info("Echec de l'export spawn : {}", e.toString());
+            ctx.getSource().sendFailure(Component.literal("§cEchec de l'export : " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    /**
+     * /spawnimport [fichier] : restaure la dimension spawn depuis une archive exportée
+     * (fichiers + etat /setspawn) et recharge la dimension immédiatement.
+     */
+    static int spawnImport(final CommandContext<CommandSourceStack> ctx, final String file)
+    {
+        final MinecraftServer server = ctx.getSource().getServer();
+        final java.nio.file.Path zipPath = SpawnIO.resolveZip(server, file);
+        if (!java.nio.file.Files.isRegularFile(zipPath))
+        {
+            ctx.getSource().sendFailure(Component.literal(
+                "§cArchive introuvable : " + zipPath.getFileName()
+                    + " (placez le zip dans newworldspawn/exports/)"));
+            return 0;
+        }
+        try
+        {
+            SpawnIO.importZip(server, zipPath);
+            ctx.getSource().sendSuccess(() -> Component.literal(
+                "§aDimension spawn importée depuis §f" + zipPath.getFileName()
+                    + "§a, déjà rechargée (bordure + pré-generation refaites)."), false);
+            return Command.SINGLE_SUCCESS;
+        }
+        catch (final Exception e)
+        {
+            NwsLog.info("Echec de l'import spawn depuis {} : {}", zipPath, e.toString());
+            ctx.getSource().sendFailure(Component.literal("§cEchec de l'import : " + e.getMessage()));
+            return 0;
+        }
+    }
+
+    private static java.util.List<String> listExportNames(final MinecraftServer server)
+    {
+        return SpawnIO.listExports(server).stream()
+            .map(name -> name.endsWith(".zip") ? name.substring(0, name.length() - 4) : name)
+            .toList();
     }
 
     // ------------------------------------------------------------------ /randomtp [joueur]

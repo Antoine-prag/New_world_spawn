@@ -100,6 +100,12 @@ public final class SpawnState
         NwsLog.info("Spot spawn enregistre EXACTEMENT a x={}, y={}, z={}, yaw={}, pitch={}", x, y, z, yaw, pitch);
     }
 
+    /** Ecrit un etat complet tel quel sur disque (utilise par l'import /spawnimport). */
+    public static void restore(final MinecraftServer server, final SpawnState s)
+    {
+        write(server, s);
+    }
+
     private static void write(final MinecraftServer server, final SpawnState s)
     {
         try
@@ -175,7 +181,8 @@ public final class SpawnState
         }
     }
 
-    private SpawnState()
+    /** package-private : SpawnIO (import) construit un etat a restaurer. */
+    SpawnState()
     {
     }
 }

@@ -91,6 +91,20 @@ public final class GameEvents
             NewWorldSpawn.LOG.error("Dimension newworldspawn:spawn introuvable (data JSON manquant ?) — bordure non posee.");
             return;
         }
+        applyBorderAndPreload(event.getServer());
+    }
+
+    /**
+     * Bordure + pre-generation/force-load de la dimension spawn. Appele au demarrage
+     * ET apres un import (/spawnimport) qui recharge la dimension a chaud.
+     */
+    static void applyBorderAndPreload(final MinecraftServer server)
+    {
+        final ServerLevel level = spawnLevel(server);
+        if (level == null)
+        {
+            return;
+        }
         final int radiusBlocks = SpawnConfig.BORDER_RADIUS_CHUNKS.get() * 16;
         final var border = level.getWorldBorder();
         border.setCenter(0.0, 0.0);
@@ -99,12 +113,13 @@ public final class GameEvents
         border.setWarningTime(5);
         NewWorldSpawn.LOG.info("Bordure posee : centre (0,0), rayon {} blocs ({} chunks).",
             radiusBlocks, SpawnConfig.BORDER_RADIUS_CHUNKS.get());
+        loadSpawnArea(server, level);
+    }
 
-        // Pre-generation + CHUNK-MAINTENANCE (force load) : la zone centrale de la dimension
-        // reste chargee en permanence -> /spawn et les logins ne regenerent plus rien
-        // (plus de lag ni de chute dans des chunks vides). On etale la generation sur
-        // plusieurs ticks (preloadChunksPerTick) pour ne pas bloquer le boot.
-        loadSpawnArea(event.getServer(), level);
+    /** Cache du Y de spawn invalide (dimension rechargee par un import). */
+    static void resetSpawnYCache()
+    {
+        cachedSpawnY = -1.0;
     }
 
     private static void loadSpawnArea(final MinecraftServer server, final ServerLevel level)
