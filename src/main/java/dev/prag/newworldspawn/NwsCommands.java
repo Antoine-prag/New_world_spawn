@@ -25,7 +25,8 @@ import net.neoforged.neoforge.event.RegisterCommandsEvent;
  * - /setspawn all|here|off : (OP) tous les joueurs qui se connectent arrivent dans la dimension spawn ;
  *   all|here enregistrent AUSSI la position exacte de l'op comme point d'arrivee des TP.
  *   Ne change JAMAIS le respawn/lit : uniquement le point d'arrivee a la connexion.
- * - /randomtp [joueur] : (OP uniquement) sortie de la dimension spawn vers un point aleatoire de l'overworld.
+ * - /randomtp [joueur] : (OP uniquement) sortie de la dimension spawn vers un point aleatoire de
+ *   l'overworld (chunk genere ASYNCHRONE, thread worker : aucun lag serveur).
  */
 @EventBusSubscriber(modid = NewWorldSpawn.MODID)
 public final class NwsCommands
@@ -275,50 +276,91 @@ public final class NwsCommands
     }
 
     /**
-     * Surface GARANTIE : on force la generation COMPLETE du chunk (ChunkStatus.FULL) avant de lire
-     * la heightmap — getHeight sur un chunk incomplet renvoie des valeurs fausses, ce qui posait
-     * les joueurs a y~64 A L'INTERIEUR des montagnes. Occean : surface de l'eau.
+     * Surface GARANTIE SANS LAG : le chunk est genere ASYNCHRONE sur un thread worker
+     * (ServerChunkCache#getChunkFuture depuis un thread hors main) — le thread principal
+     * ne genere plus JAMAIS de chunk pour /randomtp. Avant : jusqu'a 25 chunks FULL
+     * generes EN SYNCHRONE dans le tick de la commande = gros lags serveur.
+     * Une fois le chunk pret, on lit sa heightmap (gratuit) : terre ferme -> TP direct,
+     * ocean -> nouvel essai avec un autre point aleatoire (10 essais max, sinon dernier point).
      */
-    private static int surfaceY(final ServerLevel over, final int x, final int z)
-    {
-        over.getChunk(x >> 4, z >> 4, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
-        int y = over.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z);
-        final int min = over.getSeaLevel() + 1;      // ocean : jamais sous la surface de l'eau
-        final int max = over.getMaxBuildHeight() - 2; // jamais au-dessus du plafond
-        if (y < min)
-        {
-            y = min;
-        }
-        if (y > max)
-        {
-            y = max;
-        }
-        return y;
-    }
+    private static final int RANDOMTP_MAX_ATTEMPTS = 10;
 
     private static void randomTp(final ServerPlayer p)
     {
         final ServerLevel over = p.getServer().overworld();
         final int range = SpawnConfig.RANDOM_TP_RANGE.get();
-        int x = 0, z = 0, y = 0;
-        boolean land = false;
-        for (int attempt = 0; attempt < 25; attempt++)
+        randomTpAttempt(p, over, range, 0, null);
+    }
+
+    /**
+     * Un essai = 1 chunk genere asynchrone. S'appelle a nouveau (essaie suivant) depuis
+     * le callback du future, toujours ramene sur le thread principal via server.execute.
+     */
+    private static void randomTpAttempt(final ServerPlayer p, final ServerLevel over, final int range,
+        final int attempt, final int[] lastCandidate)
+    {
+        if (p.isRemoved())
         {
-            x = Mth.randomBetweenInclusive(RANDOM, -range, range);
-            z = Mth.randomBetweenInclusive(RANDOM, -range, range);
-            y = surfaceY(over, x, z);
-            if (y > over.getSeaLevel() + 2)
+            return; // deconnecte ou mort pendant la recherche : on abandonne
+        }
+        if (attempt >= RANDOMTP_MAX_ATTEMPTS)
+        {
+            // pas de terre trouvee (grand ocean) : dernier point candidat (surface de l'eau)
+            if (lastCandidate != null)
             {
-                land = true; // terre ferme (au-dessus de la vague/ice)
-                break;
+                finishRandomTp(p, over, lastCandidate[0], lastCandidate[1], lastCandidate[2], false);
             }
+            return;
         }
-        if (!land)
-        {
-            x = Mth.randomBetweenInclusive(RANDOM, -range, range);
-            z = Mth.randomBetweenInclusive(RANDOM, -range, range);
-            y = surfaceY(over, x, z);
-        }
+        final int x = Mth.randomBetweenInclusive(RANDOM, -range, range);
+        final int z = Mth.randomBetweenInclusive(RANDOM, -range, range);
+        final int cx = x >> 4;
+        final int cz = z >> 4;
+        // getChunkFuture bloque le thread principal s'il est appele DEPUIS celui-ci
+        // (managedBlock) : on saute d'abord sur un thread worker, la generation se fait
+        // alors 100 % hors main. Ticket UNKNOWN expire en 1 tick : pas de chunk garde charge.
+        java.util.concurrent.CompletableFuture
+            .supplyAsync(() -> over.getChunkSource().getChunkFuture(cx, cz,
+                net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true),
+                net.minecraft.Util.backgroundExecutor())
+            .thenCompose(f -> f)
+            .whenComplete((result, error) -> over.getServer().execute(() -> {
+                if (p.isRemoved())
+                {
+                    return;
+                }
+                final net.minecraft.world.level.chunk.ChunkAccess chunk =
+                    (error == null && result != null && result.isSuccess()) ? result.orElse(null) : null;
+                if (chunk == null)
+                {
+                    NwsLog.info("/randomtp : generation async du chunk ({},{}) impossible ({}), nouvel essai",
+                        cx, cz, error != null ? error.toString() : "erreur chunk");
+                    randomTpAttempt(p, over, range, attempt + 1, lastCandidate);
+                    return;
+                }
+                final int y = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z);
+                final int min = over.getSeaLevel() + 1;      // ocean : jamais sous la surface de l'eau
+                final int max = over.getMaxBuildHeight() - 2; // jamais au-dessus du plafond
+                final int cy = Math.min(Math.max(y, min), max);
+                if (cy > over.getSeaLevel() + 2)
+                {
+                    finishRandomTp(p, over, x, cy, z, true); // terre ferme
+                }
+                else
+                {
+                    randomTpAttempt(p, over, range, attempt + 1, new int[] { x, cy, z });
+                }
+            }));
+    }
+
+    /**
+     * TP finale : le chunk destination vient d'etre genere asynchrone, le getChunk
+     * de securite est donc un cache-hit (aucune generation synchrone).
+     */
+    private static void finishRandomTp(final ServerPlayer p, final ServerLevel over,
+        final int x, final int y, final int z, final boolean land)
+    {
+        over.getChunk(x >> 4, z >> 4, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
         final String from = p.level().dimension().location().toString();
         p.teleportTo(over, x + 0.5, y, z + 0.5, p.getYRot(), p.getXRot());
         p.fallDistance = 0.0f;
