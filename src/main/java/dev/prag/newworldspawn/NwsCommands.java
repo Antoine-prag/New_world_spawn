@@ -255,7 +255,7 @@ public final class NwsCommands
             ctx.getSource().sendFailure(Component.literal("Commande joueur uniquement."));
             return 0;
         }
-        randomTp(p);
+        randomTp(p, null);
         return Command.SINGLE_SUCCESS;
     }
 
@@ -264,9 +264,10 @@ public final class NwsCommands
         try
         {
             final ServerPlayer target = EntityArgument.getPlayer(ctx, "joueur");
-            randomTp(target);
-            ctx.getSource().sendSuccess(() -> Component.literal(
-                "§a" + target.getName().getString() + " téléporté aléatoirement."), true);
+            // le message de confirmation est envoye a la TP REELLE (generation async),
+            // pas a la reception de la commande
+            randomTp(target, () -> ctx.getSource().sendSuccess(() -> Component.literal(
+                "§a" + target.getName().getString() + " téléporté aléatoirement."), true));
         }
         catch (final com.mojang.brigadier.exceptions.CommandSyntaxException e)
         {
@@ -280,16 +281,19 @@ public final class NwsCommands
      * (ServerChunkCache#getChunkFuture depuis un thread hors main) — le thread principal
      * ne genere plus JAMAIS de chunk pour /randomtp. Avant : jusqu'a 25 chunks FULL
      * generes EN SYNCHRONE dans le tick de la commande = gros lags serveur.
-     * Une fois le chunk pret, on lit sa heightmap (gratuit) : terre ferme -> TP direct,
-     * ocean -> nouvel essai avec un autre point aleatoire (10 essais max, sinon dernier point).
+     *
+     * FIX v1.0.15 : le ticket UNKNOWN pose par getChunkFuture expire en 1 tick — sur un
+     * serveur modde la generation prend plus longtemps, le future echouait et AUCUNE TP
+     * n'avait lieu. On pose donc AVANT chaque essai un ticket FORCED (aucun timeout) sur
+     * le thread principal, retire apres l'essai ; la generation va ainsi toujours au bout.
      */
     private static final int RANDOMTP_MAX_ATTEMPTS = 10;
 
-    private static void randomTp(final ServerPlayer p)
+    private static void randomTp(final ServerPlayer p, final Runnable onSuccess)
     {
         final ServerLevel over = p.getServer().overworld();
         final int range = SpawnConfig.RANDOM_TP_RANGE.get();
-        randomTpAttempt(p, over, range, 0, null);
+        randomTpAttempt(p, over, range, 0, null, onSuccess);
     }
 
     /**
@@ -297,18 +301,18 @@ public final class NwsCommands
      * le callback du future, toujours ramene sur le thread principal via server.execute.
      */
     private static void randomTpAttempt(final ServerPlayer p, final ServerLevel over, final int range,
-        final int attempt, final int[] lastCandidate)
+        final int attempt, final int[] lastCandidate, final Runnable onSuccess)
     {
-        if (p.isRemoved())
-        {
-            return; // deconnecte ou mort pendant la recherche : on abandonne
-        }
         if (attempt >= RANDOMTP_MAX_ATTEMPTS)
         {
             // pas de terre trouvee (grand ocean) : dernier point candidat (surface de l'eau)
             if (lastCandidate != null)
             {
-                finishRandomTp(p, over, lastCandidate[0], lastCandidate[1], lastCandidate[2], false);
+                finishRandomTp(p, over, lastCandidate[0], lastCandidate[1], lastCandidate[2], false, onSuccess);
+            }
+            else if (!p.isRemoved())
+            {
+                p.sendSystemMessage(Component.literal("§c/randomtp : aucun point trouvé, réessayez."));
             }
             return;
         }
@@ -316,26 +320,36 @@ public final class NwsCommands
         final int z = Mth.randomBetweenInclusive(RANDOM, -range, range);
         final int cx = x >> 4;
         final int cz = z >> 4;
+        final net.minecraft.world.level.ChunkPos pos = new net.minecraft.world.level.ChunkPos(cx, cz);
+        // Ticket FORCED (aucun timeout) pose sur le thread principal : garantit que la
+        // generation asynchrone se termine meme si le ticket UNKNOWN de getChunkFuture
+        // expire. Retire dans TOUS les cas dans le callback (sauf TP reussie juste avant).
+        over.getChunkSource().addRegionTicket(net.minecraft.server.level.TicketType.FORCED, pos, 0, pos);
         // getChunkFuture bloque le thread principal s'il est appele DEPUIS celui-ci
         // (managedBlock) : on saute d'abord sur un thread worker, la generation se fait
-        // alors 100 % hors main. Ticket UNKNOWN expire en 1 tick : pas de chunk garde charge.
+        // alors 100 % hors main.
         java.util.concurrent.CompletableFuture
             .supplyAsync(() -> over.getChunkSource().getChunkFuture(cx, cz,
                 net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true),
                 net.minecraft.Util.backgroundExecutor())
             .thenCompose(f -> f)
             .whenComplete((result, error) -> over.getServer().execute(() -> {
-                if (p.isRemoved())
-                {
-                    return;
-                }
                 final net.minecraft.world.level.chunk.ChunkAccess chunk =
                     (error == null && result != null && result.isSuccess()) ? result.orElse(null) : null;
+                if (p.isRemoved())
+                {
+                    over.getChunkSource().removeRegionTicket(
+                        net.minecraft.server.level.TicketType.FORCED, pos, 0, pos);
+                    return;
+                }
                 if (chunk == null)
                 {
+                    over.getChunkSource().removeRegionTicket(
+                        net.minecraft.server.level.TicketType.FORCED, pos, 0, pos);
                     NwsLog.info("/randomtp : generation async du chunk ({},{}) impossible ({}), nouvel essai",
-                        cx, cz, error != null ? error.toString() : "erreur chunk");
-                    randomTpAttempt(p, over, range, attempt + 1, lastCandidate);
+                        cx, cz, error != null ? error.toString()
+                            : result != null && result.getError() != null ? result.getError() : "erreur chunk");
+                    randomTpAttempt(p, over, range, attempt + 1, lastCandidate, onSuccess);
                     return;
                 }
                 final int y = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z);
@@ -344,11 +358,15 @@ public final class NwsCommands
                 final int cy = Math.min(Math.max(y, min), max);
                 if (cy > over.getSeaLevel() + 2)
                 {
-                    finishRandomTp(p, over, x, cy, z, true); // terre ferme
+                    finishRandomTp(p, over, x, cy, z, true, onSuccess); // terre ferme
+                    over.getChunkSource().removeRegionTicket(
+                        net.minecraft.server.level.TicketType.FORCED, pos, 0, pos);
                 }
                 else
                 {
-                    randomTpAttempt(p, over, range, attempt + 1, new int[] { x, cy, z });
+                    over.getChunkSource().removeRegionTicket(
+                        net.minecraft.server.level.TicketType.FORCED, pos, 0, pos);
+                    randomTpAttempt(p, over, range, attempt + 1, new int[] { x, cy, z }, onSuccess);
                 }
             }));
     }
@@ -358,7 +376,7 @@ public final class NwsCommands
      * de securite est donc un cache-hit (aucune generation synchrone).
      */
     private static void finishRandomTp(final ServerPlayer p, final ServerLevel over,
-        final int x, final int y, final int z, final boolean land)
+        final int x, final int y, final int z, final boolean land, final Runnable onSuccess)
     {
         over.getChunk(x >> 4, z >> 4, net.minecraft.world.level.chunk.status.ChunkStatus.FULL, true);
         final String from = p.level().dimension().location().toString();
@@ -369,6 +387,10 @@ public final class NwsCommands
         final String ou = land ? "terre ferme" : "surface de l'eau";
         p.sendSystemMessage(Component.literal("§aTéléporté vers §fx " + x + ", z " + z
             + " §7(" + ou + ")."));
+        if (onSuccess != null)
+        {
+            onSuccess.run();
+        }
         NwsLog.info("/randomtp : {} (depuis {}) -> x{} z{} y{} ({})", p.getName().getString(), from,
             x, z, y, ou);
     }
